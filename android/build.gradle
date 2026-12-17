@@ -1,0 +1,8 @@
+plugins{id 'com.android.application' version '8.13.2';id 'org.jetbrains.kotlin.android' version '2.2.0'}
+android{namespace 'app.invoice';compileSdk 36
+ defaultConfig{applicationId 'app.invoice.estimates';minSdk 29;targetSdk 36;versionCode 1;versionName '1.0.0'}
+ sourceSets{main{manifest.srcFile 'src/AndroidManifest.xml';java.srcDirs=['src'];assets.srcDirs=['../web']}}
+ buildTypes{release{minifyEnabled false}}
+ compileOptions{sourceCompatibility JavaVersion.VERSION_17;targetCompatibility JavaVersion.VERSION_17}}
+kotlin{jvmToolchain(17)}
+dependencies{implementation 'com.android.billingclient:billing-ktx:8.3.0'}
