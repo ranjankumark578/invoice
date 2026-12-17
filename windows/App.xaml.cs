@@ -16,6 +16,6 @@ window.WindowsStoreBilling={getLicense:()=>call('license'),requestPurchase:id=>c
   W.Source=new Uri("https://app.local/index.html");}}
 public class StoreBridge{StoreContext ctx=StoreContext.GetDefault();public StoreBridge(IntPtr h){InitializeWithWindow.Initialize(ctx,h);}
  public async Task<string> GetLicense(){var l=await ctx.GetAppLicenseAsync();foreach(var a in l.AddOnLicenses.Values)if(a.IsActive)
-  return $"{{\"state\":\"active\",\"expiresAt\":{new DateTimeOffset(a.ExpirationDate).ToUnixTimeMilliseconds()},\"sku\":\"{a.SkuStoreId}\"}}";
-  return l.IsTrial?$"{{\"state\":\"trial\",\"expiresAt\":{new DateTimeOffset(l.ExpirationDate).ToUnixTimeMilliseconds()}}}":"{\"state\":\"none\"}";}
+  return $"{{\"state\":\"active\",\"expiresAt\":{a.ExpirationDate.ToUnixTimeMilliseconds()},\"sku\":\"{a.SkuStoreId}\"}}";
+  return l.IsTrial?$"{{\"state\":\"trial\",\"expiresAt\":{l.ExpirationDate.ToUnixTimeMilliseconds()}}}":"{\"state\":\"none\"}";}
  public async Task<string> RequestPurchase(string id){await ctx.RequestPurchaseAsync(id);return await GetLicense();}}}
