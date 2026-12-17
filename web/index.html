@@ -1,0 +1,315 @@
+<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>Invoice, Estimate &amp; Receipt</title><style>
+body{font:16px system-ui;margin:0;background:#fff;color:#111}main{max-width:720px;margin:auto;padding:12px}
+button,select,input{font:inherit;padding:8px;margin:2px;border:2px solid #111;border-radius:6px;background:#fff}button{background:#111;color:#fff}
+.warn{background:#ffe08a;padding:8px;font-weight:700}.paper{position:relative;border:1px solid #888;padding:16px;margin-top:12px}
+.stamp{position:absolute;right:16px;top:40px;border:4px solid #c00;color:#c00;padding:4px 12px;transform:rotate(-12deg);font-weight:900}
+canvas{border:1px dashed #555;touch-action:none}.sig{height:60px}.ph{max-width:100%}table{width:100%}
+@media print{main>*:not(#pv){display:none}.paper{border:0}}
+
+#qk,#go{font-size:1.2em;padding:12px 20px;background:#0a7}
+@media(prefers-color-scheme:dark){body{background:#111;color:#eee}input,select{background:#222;color:#eee;border-color:#888}button{background:#eee;color:#111}#qk,#go{color:#fff}a{color:#8cf}}
+</style></head><body><main id=app>Loading…</main>
+<script>
+/* === calc === */
+/* MIT. Integer minor-unit math; tax is computed per rate group (matches e-invoice rules). */
+const Calc=(()=>{const loc={l:undefined,cur:'USD'},dg={};
+const digits=c=>dg[c]??(dg[c]=(()=>{try{return Math.min(2,new Intl.NumberFormat('en',{style:'currency',currency:c}).resolvedOptions().maximumFractionDigits)}catch{return 2}})());
+const today=()=>{const d=new Date();return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0')};
+const num=(s,cd)=>{if(typeof s==='number')return isFinite(s)?s:0;s=String(s??'').replace(/[\s\u00a0'’]/g,'').replace(/[^\d.,\-]/g,'');if(!s)return 0;const lc=s.lastIndexOf(','),ld=s.lastIndexOf('.');
+ if(lc>=0&&ld>=0)s=lc>ld?s.replace(/\./g,'').replace(',','.'):s.replace(/,/g,'');
+ else if(lc>=0)s=((s.match(/,/g).length===1&&(cd||/,\d{1,2}$/.test(s))))?s.replace(',','.'):s.replace(/,/g,'');
+ else if(ld>=0&&s.match(/\./g).length>1)s=s.replace(/\./g,'');
+ const v=parseFloat(s);return isNaN(v)?0:v};
+const fmtDate=(s,p={})=>{if(!s)return'—';const[y,m,d]=s.split('-');return p.dateFmt==='DD/MM/YYYY'?`${d}/${m}/${y}`:p.dateFmt==='MM/DD/YYYY'?`${m}/${d}/${y}`:s};
+function compute(d){const st=10**(2-digits(d.currency||loc.cur)),R=x=>Math.round(x/st)*st,inc=d.taxMode==='inclusive',z=!!d.taxCase&&d.taxCase!=='standard',grp={};let sub=0;
+ const lines=(d.items||[]).map(i=>{const rt=z?0:num(i.tax,true),g=R(num(i.qty)*num(i.rate)),d0=i.discType==='fixed'?R(num(i.disc)):R(g*num(i.disc,true)/100),n=g-(g>0?Math.min(d0,g):0);sub+=n;(grp[rt]=grp[rt]||{rate:rt,base:0}).base+=n;return{net:n,rate:rt,total:n}});
+ const dd=sub>0?Math.min(sub,d.discType==='fixed'?R(num(d.disc)):R(sub*num(d.disc,true)/100)):0,k=sub>0?(sub-dd)/sub:1,gs=Object.values(grp);gs.forEach(g=>g.b=R(g.base*k));
+ const diff=(sub-dd)-gs.reduce((a,g)=>a+g.b,0);if(diff&&gs.length)gs.reduce((a,g)=>Math.abs(g.b)>Math.abs(a.b)?g:a).b+=diff;
+ const sh=R(num(d.shipping));if(sh){const sr=z?0:num(d.shipTax,true);let g=gs.find(x=>x.rate===sr);if(!g)gs.push(g={rate:sr,base:0,b:0});g.b+=sh}
+ const rates=gs.map(g=>{const t=inc?R(g.b-g.b/(1+g.rate/100)):R(g.b*g.rate/100);return{rate:g.rate,base:inc?g.b-t:g.b,tax:t}}),tax=rates.reduce((a,r)=>a+r.tax,0),net=sub-dd;
+ const t2=!z&&!inc&&num(d.tax2Rate,true)?R(net*num(d.tax2Rate,true)/100):0,total=(inc?net+sh:net+sh+tax)+t2,paid=(d.payments||[]).reduce((a,p)=>a+R(num(p.amount)),0);
+ return{lines,subtotal:sub,tax,tax2:t2,rates,discount:dd,total,paid,balance:total-paid,overdue:total-paid>0&&!!d.due&&d.due<today()}}
+const money=(c,cur=loc.cur)=>new Intl.NumberFormat(loc.l,{style:'currency',currency:cur}).format(c/100);
+return{loc,digits,fmtDate,today,num,rate:s=>num(s,true),compute,money,toCents:s=>{const v=num(s)*100;return Math.round(v+(v>=0?1e-7:-1e-7))}}})();
+/* === store === */
+/* MIT. Local-only persistence (localStorage) + integrity-checked backup. */
+const Store=(()=>{const P='ie_';
+const get=(k,d)=>{try{return JSON.parse(localStorage.getItem(P+k))??d}catch{return d}};
+const set=(k,v)=>localStorage.setItem(P+k,JSON.stringify(v));
+const KEYS=['profile','clients','items','docs','expenses','taxrates'];
+const upsert=(k,o)=>{const a=get(k,[]);o.id=o.id||uid();const i=a.findIndex(x=>x.id===o.id);i<0?a.push(o):a[i]=o;set(k,a);return o};
+const remove=(k,id)=>set(k,get(k,[]).filter(x=>x.id!==id));
+function sha256js(str){const b=new TextEncoder().encode(str),P=[];for(let n=2;P.length<64;n++)if(P.every(p=>n%p))P.push(n);
+ const K=P.map(p=>Math.floor((Math.cbrt(p)%1)*4294967296)),H=P.slice(0,8).map(p=>Math.floor((Math.sqrt(p)%1)*4294967296)),l=b.length,pl=((l+9+63)>>6)<<6,m=new Uint8Array(pl);m.set(b);m[l]=128;const dv=new DataView(m.buffer);dv.setUint32(pl-4,(l*8)>>>0);dv.setUint32(pl-8,Math.floor(l*8/4294967296));
+ const r=(x,n)=>(x>>>n)|(x<<(32-n));for(let o=0;o<pl;o+=64){const w=new Uint32Array(64);for(let i=0;i<16;i++)w[i]=dv.getUint32(o+i*4);
+  for(let i=16;i<64;i++){const a=w[i-15],c=w[i-2];w[i]=(w[i-16]+(r(a,7)^r(a,18)^(a>>>3))+w[i-7]+(r(c,17)^r(c,19)^(c>>>10)))>>>0}
+  let[a,b2,c,d,e,f,g,h]=H;for(let i=0;i<64;i++){const t1=(h+(r(e,6)^r(e,11)^r(e,25))+((e&f)^(~e&g))+K[i]+w[i])>>>0,t2=((r(a,2)^r(a,13)^r(a,22))+((a&b2)^(a&c)^(b2&c)))>>>0;h=g;g=f;f=e;e=(d+t1)>>>0;d=c;c=b2;b2=a;a=(t1+t2)>>>0}
+  [a,b2,c,d,e,f,g,h].forEach((v,i)=>H[i]=(H[i]+v)>>>0)}return H.map(x=>x.toString(16).padStart(8,'0')).join('')}
+const uid=()=>crypto&&crypto.randomUUID?crypto.randomUUID():Date.now().toString(36)+Math.random().toString(36).slice(2,10);
+async function hash(s){if(crypto&&crypto.subtle&&crypto.subtle.digest){const b=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(s));return[...new Uint8Array(b)].map(x=>x.toString(16).padStart(2,'0')).join('')}return sha256js(s)}
+async function backup(){const data={};KEYS.forEach(k=>data[k]=get(k,k==='profile'?{}:[]));const body=JSON.stringify(data);return JSON.stringify({v:1,at:new Date().toISOString(),body,sha256:await hash(body)})}
+async function restore(txt){const o=JSON.parse(txt);if(o.v!==1||await hash(o.body)!==o.sha256)throw new Error('Backup failed integrity check');const d=JSON.parse(o.body);KEYS.forEach(k=>{const v=d[k]??(k==='profile'?{}:[]);if(k==='profile'?(typeof v!=='object'||Array.isArray(v)||!v):!Array.isArray(v))throw new Error('Backup format invalid');set(k,v)})}
+function csv(docs,C){const q=s=>'"'+String(s??'').replace(/"/g,'""')+'"';
+ return['Number,Type,Date,Client,Total,Paid,Balance'].concat(docs.map(d=>{const c=C.compute(d);return[d.number,d.type,d.date,d.client,c.total/100,c.paid/100,c.balance/100].map(q).join(',')})).join('\n')}
+return{get,set,upsert,remove,backup,restore,csv,sha256js}})();
+/* === pdf === */
+/* MIT. Preview/print, stamps, signature pad. */
+const Pdf=(()=>{const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const K='date,supply,due,bill,sub,disc,total,paid,bal,over,pay,reg,rc,ex,estimate,invoice,proforma,creditnote,po,receipt,delivery'.split(','),V={
+en:'Date|Supply date|Due|Bill to|Subtotal|Discount|Total|Paid|Balance|OVERDUE|Pay to|Reg. no.|Reverse charge: tax to be accounted for by the recipient.|Tax exempt / zero-rated supply.|Estimate|Invoice|Proforma invoice|Credit note|Purchase order|Receipt|Delivery note',
+de:'Datum|Leistungsdatum|Fällig|Rechnung an|Zwischensumme|Rabatt|Gesamt|Bezahlt|Offener Betrag|ÜBERFÄLLIG|Zahlbar an|Reg.-Nr.|Steuerschuldnerschaft des Leistungsempfängers (Reverse Charge).|Steuerfreie Leistung.|Angebot|Rechnung|Proforma-Rechnung|Gutschrift|Bestellung|Quittung|Lieferschein',
+fr:'Date|Date de livraison|Échéance|Facturé à|Sous-total|Remise|Total|Payé|Solde|EN RETARD|Payable à|N° d’enregistrement|Autoliquidation : TVA due par le preneur.|Opération exonérée / taux zéro.|Devis|Facture|Facture proforma|Avoir|Bon de commande|Reçu|Bon de livraison',
+es:'Fecha|Fecha de operación|Vencimiento|Facturar a|Subtotal|Descuento|Total|Pagado|Saldo|VENCIDA|Pagar a|N.º de registro|Inversión del sujeto pasivo: el impuesto lo liquida el destinatario.|Operación exenta / tipo cero.|Presupuesto|Factura|Factura proforma|Factura rectificativa|Orden de compra|Recibo|Albarán',
+it:'Data|Data operazione|Scadenza|Intestata a|Subtotale|Sconto|Totale|Pagato|Saldo|SCADUTA|Pagare a|N. registrazione|Inversione contabile: imposta a carico del destinatario.|Operazione esente / aliquota zero.|Preventivo|Fattura|Fattura proforma|Nota di credito|Ordine d’acquisto|Ricevuta|Documento di trasporto',
+nl:'Datum|Leveringsdatum|Vervaldatum|Factureren aan|Subtotaal|Korting|Totaal|Betaald|Openstaand saldo|VERLOPEN|Betalen aan|Reg.nr.|BTW verlegd.|Vrijgestelde levering / nultarief.|Offerte|Factuur|Proforma factuur|Creditnota|Inkooporder|Kwitantie|Pakbon',
+sv:'Datum|Leveransdatum|Förfallodatum|Faktureras till|Delsumma|Rabatt|Summa|Betalt|Att betala|FÖRFALLEN|Betala till|Reg.nr|Omvänd skattskyldighet: köparen redovisar momsen.|Momsfri / nollskattad leverans.|Offert|Faktura|Proformafaktura|Kreditfaktura|Inköpsorder|Kvitto|Följesedel',
+ja:'日付|納品日|支払期限|請求先|小計|値引き|合計|支払済|残高|期限超過|お支払先|登録番号|リバースチャージ：受領者が税を申告・納付します。|非課税／ゼロ税率の取引。|見積書|請求書|プロフォーマ請求書|クレジットノート|発注書|領収書|納品書'};
+const I=Object.fromEntries(Object.entries(V).map(([l,v])=>[l,Object.fromEntries(v.split('|').map((t,i)=>[K[i],t]))]));
+const TL={estimate:'Estimate',invoice:'Invoice',proforma:'Proforma invoice',creditnote:'Credit note',po:'Purchase order',receipt:'Receipt',delivery:'Delivery note'};
+const img=v=>/^data:image\/(png|jpe?g|gif|webp);base64,[A-Za-z0-9+\/=]+$/.test(v||'')?v:'';
+function html(d,p,C){const Lx=I[d.lang||p.lang||'en']||I.en,c=C.compute(d),m=v=>C.money(v,d.currency||p.currency),T=(d.type==='invoice'&&p.invoiceTitle&&Lx===I.en&&p.invoiceTitle)||Lx[d.type]||d.type,tc=d.taxCase&&d.taxCase!=='standard',L=esc(p.taxLabel||'Tax ID');
+ const note=d.taxCase==='reverse'?Lx.rc:tc?Lx.ex:'';
+ return`<div class="paper ${esc(d.template||'classic')}">${img(p.logo)?`<img src="${img(p.logo)}" style="height:48px">`:''}<h2>${esc(p.name)}</h2><small>${esc(p.address)}<br>${esc(p.contact)} ${esc(p.website)}${p.taxId?`<br>${L}: ${esc(p.taxId)}`:''}${p.regNo?`<br>${Lx.reg}: ${esc(p.regNo)}`:''}</small>
+ ${d.stamp?`<div class="stamp">${esc(d.stamp)}</div>`:''}<h3>${esc(T.toUpperCase())} ${esc(d.number)}</h3>
+ <p>${Lx.date} ${C.fmtDate(d.date,p)}${d.supplyDate?' · '+Lx.supply+' '+C.fmtDate(d.supplyDate,p):''} · ${Lx.due} ${C.fmtDate(d.due,p)}<br>${Lx.bill}: ${esc(d.client)}${d.clientAddr?'<br>'+esc(d.clientAddr):''}${d.clientTaxId?`<br>${L}: ${esc(d.clientTaxId)}`:''}</p>
+ <table>${(d.items||[]).map((i,n)=>`<tr><td>${esc(i.sku?i.sku+' · ':'')}${esc(i.name)}</td><td>${i.qty}${d.unit?' '+esc(d.unit):''} × ${m(i.rate)}</td><td>${c.lines[n].rate}%</td><td>${m(c.lines[n].net)}</td></tr>`).join('')}</table>
+ <p>${Lx.sub} ${m(c.subtotal)} · ${Lx.disc} ${m(c.discount)} · ${esc(p.taxName||'Tax')} ${m(c.tax)}${c.tax2?` · ${esc(d.tax2Name||'Tax 2')} ${m(c.tax2)}`:''}<br><b>${Lx.total} ${m(c.total)}</b> · ${Lx.paid} ${m(c.paid)}${d.method&&c.paid?' ('+esc(d.method)+')':''} · <b>${Lx.bal} ${m(c.balance)}</b>${c.overdue?' ('+Lx.over+')':''}</p>
+ ${c.rates.length>1?`<small>${c.rates.map(r=>`${r.rate}%: ${m(r.base)} + ${m(r.tax)}`).join(' | ')}</small>`:''}${d.fxRate&&d.currency&&d.currency!==p.currency?`<p><small>1 ${esc(d.currency)} = ${d.fxRate} ${esc(p.currency)}: total ${C.money(Math.round(c.total*d.fxRate),p.currency)}, ${esc(p.taxName||'tax')} ${C.money(Math.round(c.tax*d.fxRate),p.currency)}</small></p>`:''}${note?`<p><i>${note}</i></p>`:''}
+ ${p.payInfo?`<p><b>${Lx.pay}:</b> ${esc(p.payInfo)}</p>`:''}${img(d.sig)?`<img class="sig" style="height:${60*(+d.sigScale||1)}px;transform:rotate(${+d.sigRot||0}deg)" src="${img(d.sig)}">`:''}${(d.photos||[]).filter(img).map(x=>`<img class="ph" src="${x}">`).join('')}<small>${esc(d.notes)}</small>${p.footer?`<p><small>${esc(p.footer)}</small></p>`:''}</div>`}
+function pad(cv){const x=cv.getContext('2d');let on=false;x.lineWidth=2;x.lineCap='round';
+ const pt=e=>{const r=cv.getBoundingClientRect();return[(e.clientX-r.left)*cv.width/r.width,(e.clientY-r.top)*cv.height/r.height]};
+ cv.onpointerdown=e=>{on=true;x.beginPath();x.moveTo(...pt(e))};cv.onpointermove=e=>{if(on){x.lineTo(...pt(e));x.stroke()}};cv.onpointerup=()=>on=false;
+ return{clear:()=>x.clearRect(0,0,cv.width,cv.height),data:()=>cv.toDataURL('image/png')}}
+const typed=(t,cv)=>{const x=cv.getContext('2d');x.clearRect(0,0,cv.width,cv.height);x.font='italic 48px cursive';x.fillText(t,10,65)};
+const readImg=f=>new Promise(r=>{const o=new FileReader();o.onload=()=>r(o.result);o.readAsDataURL(f)});
+const CSS='.paper{position:relative;padding:16px;font:14px sans-serif;border:1px solid #888;background:#fff;color:#111}.paper.modern{border-top:8px solid #0a7}.paper.modern h2,.paper.modern h3{color:#0a7}.paper.minimal{border:0;font-family:Georgia,serif}.stamp{position:absolute;right:16px;top:40px;border:4px solid #c00;color:#c00;padding:4px 12px;transform:rotate(-12deg);font-weight:900}table{width:100%}.ph{max-width:100%}';
+document.head.appendChild(Object.assign(document.createElement('style'),{textContent:CSS}));
+const b64=data=>data.startsWith('data:')?data.split(',')[1]:btoa(unescape(encodeURIComponent(data)));
+let PAPER='A4';let pst;const paper=z=>{PAPER=z;pst=pst||document.head.appendChild(document.createElement('style'));pst.textContent='@page{size:'+(z==='Letter'?'letter':'A4')+';margin:12mm}'};
+const download=async(name,data,type)=>{if(window.AndroidFiles){alert(AndroidFiles.save(name,b64(data),type)==='ok'?'Saved to Downloads: '+name:'Save failed');return}
+ const blob=data.startsWith('data:')?await(await fetch(data)).blob():new Blob([data],{type});const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=name;a.click()};
+async function image(d,p,C){const t=document.createElement('div');t.innerHTML=html(d,p,C);const W=700,H=Math.max(600,Math.ceil(document.querySelector('#pv')?.scrollHeight||1000)+40);
+ const svg=`<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}"><foreignObject width="100%" height="100%"><div xmlns="http://www.w3.org/1999/xhtml"><style>${CSS}</style>${new XMLSerializer().serializeToString(t)}</div></foreignObject></svg>`;
+ const im=new Image();await new Promise((r,j)=>{im.onload=r;im.onerror=j;im.src='data:image/svg+xml;charset=utf-8,'+encodeURIComponent(svg)});
+ const cv=document.createElement('canvas');cv.width=W*2;cv.height=H*2;const x=cv.getContext('2d');x.fillStyle='#fff';x.fillRect(0,0,cv.width,cv.height);x.scale(2,2);x.drawImage(im,0,0);return cv.toDataURL('image/png')}
+return{LANGS:Object.keys(I),TL,typed,readImg,html,pad,image,paper,print:()=>window.AndroidFiles?AndroidFiles.print('Document',PAPER):window.print(),download}})();
+/* === billing === */
+/* MIT. Real store billing bridge. Entitlement comes ONLY from native stores; preview mode is labeled non-production. */
+const Billing=(()=>{const KEY='ie_entitlement',SKUS={monthly:'pro_monthly',annual:'pro_annual'},GRACE=7*864e5;
+const mode=()=>window.AndroidBilling?'android':window.WindowsStoreBilling?'windows':'preview';
+const cache=()=>{try{return JSON.parse(localStorage.getItem(KEY))}catch{return null}};
+const save=s=>{s.checkedAt=Date.now();localStorage.setItem(KEY,JSON.stringify(s));return s};
+// Native bridges return JSON: {state:'active'|'trial'|'expired'|'none', expiresAt:ms, sku}
+async function native(fn,...a){const m=mode(),b=m==='android'?window.AndroidBilling:window.WindowsStoreBilling;
+ const r=await Promise.resolve(b[fn](...a));return typeof r==='string'?JSON.parse(r):r}
+async function refresh(){const m=mode();
+ if(m==='preview'){return cache()||{state:'none',mode:m}}
+ try{const s=await native(m==='android'?'queryPurchases':'getLicense');if(s.error)throw new Error(s.error);return save({...s,mode:m})}
+ catch(e){const c=cache();return c?{...c,offline:true,stale:Date.now()-c.checkedAt>GRACE}:{state:'none',mode:m,offline:true,error:String(e)}}}
+async function purchase(plan){const m=mode();
+ if(m==='preview'){return save({state:'trial',expiresAt:Date.now()+3*864e5,mode:m,sandbox:true})} // PREVIEW ONLY
+ const s=await native(m==='android'?'launchPurchase':'requestPurchase',SKUS[plan]);let st=save({...s,mode:m});
+ for(let i=0;i<20&&!isUnlocked(st);i++){await new Promise(r=>setTimeout(r,3000));st=await refresh()}
+ return st}
+const isUnlocked=s=>!!s&&['active','trial'].includes(s.state)&&(!s.expiresAt||s.expiresAt>Date.now()||(s.offline&&!s.stale));
+const manageUrl=()=>mode()==='windows'?'ms-windows-store://downloadsandupdates':'https://play.google.com/store/account/subscriptions';
+return{mode,refresh,purchase,isUnlocked,manageUrl,cache,SKUS}})();
+/* === einvoice === */
+/* MIT. Best-effort UBL 2.1 e-invoice (Peppol BIS Billing 3.0 / XRechnung 3.0 UBL syntax). Validate with an official validator before use. */
+const EInv=(()=>{const x=s=>String(s??'').replace(/[<>&"']/g,c=>({'<':'&lt;','>':'&gt;','&':'&amp;','"':'&quot;',"'":'&apos;'}[c])),f=v=>(v/100).toFixed(2);
+const CUST={peppol:'urn:cen.eu:en16931:2017#compliant#urn:fdc:peppol.eu:2017:poacc:billing:3.0',xrechnung:'urn:cen.eu:en16931:2017#compliant#urn:xeignung:xrechnung_3.0'},UNIT={hrs:'HUR',days:'DAY',km:'KMT'};
+const ep=v=>{const m=/^(\d{4}):(.+)$/.exec(v);return`<cbc:EndpointID schemeID="${m?m[1]:'EM'}">${x(m?m[2]:v)}</cbc:EndpointID>`};
+const party=(n,s,c,z,cc,vat,e,ct)=>`<cac:Party>${ep(e)}<cac:PartyName><cbc:Name>${x(n)}</cbc:Name></cac:PartyName><cac:PostalAddress><cbc:StreetName>${x(s)}</cbc:StreetName><cbc:CityName>${x(c)}</cbc:CityName><cbc:PostalZone>${x(z)}</cbc:PostalZone><cac:Country><cbc:IdentificationCode>${x(String(cc).toUpperCase())}</cbc:IdentificationCode></cac:Country></cac:PostalAddress>${vat?`<cac:PartyTaxScheme><cbc:CompanyID>${x(vat)}</cbc:CompanyID><cac:TaxScheme><cbc:ID>VAT</cbc:ID></cac:TaxScheme></cac:PartyTaxScheme>`:''}<cac:PartyLegalEntity><cbc:RegistrationName>${x(n)}</cbc:RegistrationName></cac:PartyLegalEntity>${ct||''}</cac:Party>`;
+function build(d,p,cl,C){const e=[],cur=d.currency||p.currency||'EUR',c=C.compute(d),cn=d.type==='creditnote',fmt=p.eiFmt||'peppol',mail=p.eiMail||(/@/.test(p.eiEp||'')?p.eiEp:'');
+ if(!['invoice','creditnote'].includes(d.type))e.push('Only invoices and credit notes can be exported');
+ if(d.taxMode==='inclusive')e.push('Set tax mode to exclusive');if(c.discount)e.push('Document-level discount is not supported: use line discounts');if(c.tax2)e.push('A second tax is not supported');if(+d.shipping)e.push('Add shipping as a normal line');
+ [[p.name,'your business name'],[p.eiStreet,'your street'],[p.eiCity,'your city'],[p.eiZip,'your postcode'],[p.eiCc,'your country code'],[p.taxId,'your tax ID'],[p.eiEp,'your electronic address'],[p.eiIban,'your IBAN'],[d.client,'client name'],[cl.street,'client street'],[cl.city,'client city'],[cl.zip,'client postcode'],[cl.cc,'client country code'],[cl.endpoint,'client electronic address'],[d.buyerRef,'buyer reference'],[d.date,'issue date'],...(fmt==='xrechnung'?[[p.eiContact,'contact name'],[p.eiPhone,'contact phone'],[mail,'contact email']]:[])].forEach(([v,l])=>{if(!String(v||'').trim())e.push('Missing: '+l)});
+ if(!(d.items||[]).length)e.push('No lines');if(p.taxId&&!/^[A-Za-z]{2}/.test(p.taxId))e.push('Your tax ID must start with the 2-letter country prefix, e.g. DE123456789');if(d.clientTaxId&&!/^[A-Za-z]{2}/.test(d.clientTaxId))e.push('Client tax ID must start with the 2-letter country prefix');if(d.taxCase==='reverse'&&!d.clientTaxId)e.push('Reverse charge needs the buyer VAT ID');if(e.length)return{errors:e};
+ const st=10**(2-C.digits(cur)),R=v=>Math.round(v/st)*st,z=d.taxCase||'standard',tag=cn?'CreditNote':'Invoice',grp={};let sum=0;
+ const lines=d.items.map((i,n)=>{const net=c.lines[n].net,g=R((+i.qty||0)*(+i.rate||0)),rt=z==='standard'?+i.tax||0:0,cat=z==='reverse'?'AE':z==='exempt'?'E':rt>0?'S':'Z';sum+=net;const k=cat+'|'+rt;grp[k]=grp[k]||{cat,rt,base:0};grp[k].base+=net;
+  const tc=`<cac:ClassifiedTaxCategory><cbc:ID>${cat}</cbc:ID><cbc:Percent>${rt}</cbc:Percent><cac:TaxScheme><cbc:ID>VAT</cbc:ID></cac:TaxScheme></cac:ClassifiedTaxCategory>`;
+  return`<cac:${tag}Line><cbc:ID>${n+1}</cbc:ID><cbc:${cn?'Credited':'Invoiced'}Quantity unitCode="${UNIT[d.unit]||'C62'}">${+i.qty||0}</cbc:${cn?'Credited':'Invoiced'}Quantity><cbc:LineExtensionAmount currencyID="${cur}">${f(net)}</cbc:LineExtensionAmount>${g>net?`<cac:AllowanceCharge><cbc:ChargeIndicator>false</cbc:ChargeIndicator><cbc:AllowanceChargeReason>Discount</cbc:AllowanceChargeReason><cbc:Amount currencyID="${cur}">${f(g-net)}</cbc:Amount></cac:AllowanceCharge>`:''}<cac:Item><cbc:Name>${x(i.name||'Item')}</cbc:Name>${tc}</cac:Item><cac:Price><cbc:PriceAmount currencyID="${cur}">${f(+i.rate||0)}</cbc:PriceAmount></cac:Price></cac:${tag}Line>`});
+ let taxSum=0;const subs=Object.values(grp).map(g=>{const t=g.cat==='S'?R(g.base*g.rt/100):0;taxSum+=t;
+  return`<cac:TaxSubtotal><cbc:TaxableAmount currencyID="${cur}">${f(g.base)}</cbc:TaxableAmount><cbc:TaxAmount currencyID="${cur}">${f(t)}</cbc:TaxAmount><cac:TaxCategory><cbc:ID>${g.cat}</cbc:ID><cbc:Percent>${g.rt}</cbc:Percent>${g.cat==='AE'?'<cbc:TaxExemptionReason>Reverse charge</cbc:TaxExemptionReason>':g.cat==='E'?'<cbc:TaxExemptionReason>Exempt</cbc:TaxExemptionReason>':''}<cac:TaxScheme><cbc:ID>VAT</cbc:ID></cac:TaxScheme></cac:TaxCategory></cac:TaxSubtotal>`}).join('');
+ const incl=sum+taxSum,paid=c.paid,cp=[['Name',p.eiContact],['Telephone',p.eiPhone],['ElectronicMail',mail]].filter(([,v])=>v).map(([k,v])=>`<cbc:${k}>${x(v)}</cbc:${k}>`).join(''),ct=cp?`<cac:Contact>${cp}</cac:Contact>`:'';
+ const xml=`<?xml version="1.0" encoding="UTF-8"?>\n<${tag} xmlns="urn:oasis:names:specification:ubl:schema:xsd:${tag}-2" xmlns:cac="urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2" xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2"><cbc:CustomizationID>${CUST[fmt]||CUST.peppol}</cbc:CustomizationID><cbc:ProfileID>urn:fdc:peppol.eu:2017:poacc:billing:01:1.0</cbc:ProfileID><cbc:ID>${x(d.number)}</cbc:ID><cbc:IssueDate>${d.date}</cbc:IssueDate>${cn?'':`<cbc:DueDate>${d.due||d.date}</cbc:DueDate>`}<cbc:${tag}TypeCode>${cn?381:380}</cbc:${tag}TypeCode><cbc:DocumentCurrencyCode>${cur}</cbc:DocumentCurrencyCode><cbc:BuyerReference>${x(d.buyerRef)}</cbc:BuyerReference><cac:AccountingSupplierParty>${party(p.name,p.eiStreet,p.eiCity,p.eiZip,p.eiCc,p.taxId,p.eiEp,ct)}</cac:AccountingSupplierParty><cac:AccountingCustomerParty>${party(d.client,cl.street,cl.city,cl.zip,cl.cc,d.clientTaxId,cl.endpoint)}</cac:AccountingCustomerParty><cac:PaymentMeans><cbc:PaymentMeansCode>30</cbc:PaymentMeansCode><cac:PayeeFinancialAccount><cbc:ID>${x(p.eiIban.replace(/\s/g,''))}</cbc:ID></cac:PayeeFinancialAccount></cac:PaymentMeans><cac:TaxTotal><cbc:TaxAmount currencyID="${cur}">${f(taxSum)}</cbc:TaxAmount>${subs}</cac:TaxTotal><cac:LegalMonetaryTotal><cbc:LineExtensionAmount currencyID="${cur}">${f(sum)}</cbc:LineExtensionAmount><cbc:TaxExclusiveAmount currencyID="${cur}">${f(sum)}</cbc:TaxExclusiveAmount><cbc:TaxInclusiveAmount currencyID="${cur}">${f(incl)}</cbc:TaxInclusiveAmount><cbc:PrepaidAmount currencyID="${cur}">${f(paid)}</cbc:PrepaidAmount><cbc:PayableAmount currencyID="${cur}">${f(incl-paid)}</cbc:PayableAmount></cac:LegalMonetaryTotal>${lines.join('')}</${tag}>`;
+ return{errors:[],xml}}
+return{build}})();
+/* === app === */
+/* MIT. UI: gating, directories, profile, editor, 1-tap convert. */
+const $=s=>document.querySelector(s),app=$('#app'),TERMS={'Due on Receipt':0,'Net 7':7,'Net 14':14,'Net 30':30};let ent=null;
+const nextNo=t=>PFX[t]+'-'+String(1+Math.max(0,...Store.get('docs',[]).filter(d=>d.type===t).map(d=>parseInt(String(d.number).split('-').pop())||0))).padStart(4,'0');
+const addDays=n=>plus(Calc.today(),n);
+const opts=(a,sel)=>a.map(x=>`<option ${x===sel?'selected':''}>${x}</option>`).join('');
+async function init(){setLocale(Store.get('profile',{}));runRecurring();ent=await Billing.refresh();Billing.isUnlocked(ent)?list():paywall()}
+function paywall(){app.oninput=app.onchange=null;app.innerHTML=`<h2>Start your free trial</h2><p>3-day free trial, then a low monthly or annual subscription billed and managed by ${Billing.mode()==='windows'?'Microsoft Store':'Google Play'}. It renews automatically until cancelled: <a href="${Billing.manageUrl()}">manage or cancel</a>. Documents stay on this device.</p>
+ ${Billing.mode()==='preview'?'<p class="warn">LOCAL PREVIEW (non-production): no real purchase occurs.</p>':''}
+ <button id=m>Monthly</button> <button id=a>Annual</button> <button id=r>Restore Purchases / Refresh License</button><p id=msg></p>`;
+ const msg=t=>$('#msg').textContent=t,go=async p=>{try{msg('Waiting for the store…');ent=await Billing.purchase(p);Billing.isUnlocked(ent)?list():msg('Not active yet.')}catch(e){msg('Purchase failed: '+e.message)}};
+ $('#m').onclick=()=>go('monthly');$('#a').onclick=()=>go('annual');
+ $('#r').onclick=async()=>{ent=await Billing.refresh();Billing.isUnlocked(ent)?list():msg(ent.offline?'Offline: cannot verify.':'No active subscription found.')}}
+function list(){app.oninput=app.onchange=null;const docs=Store.get('docs',[]);app.innerHTML=`<h2>Documents</h2><button id=qk>⚡ Quick create</button> <input id=q placeholder=Search> ${Object.keys(PFX).map(t=>`<button data-n=${t}>+ ${Pdf.TL[t]}</button>`).join(' ')}
+ <button id=pf>Business</button> <button id=dc>Clients &amp; Items</button> <button id=trm>Tax rates</button> <button id=ex>Expenses</button> <button id=rp>Reports</button> <button id=bk>Backup</button> <label>Restore <input type=file id=rs></label> <button id=cv>CSV</button> <button id=pl>Licenses &amp; Privacy</button> <button id=st>Subscription</button> <button id=er>Erase all data</button> <button id=rf>Refresh License</button>
+ <ul>${docs.map(d=>`<li><a href=# data-o=${d.id}>${escH(d.number)} ${escH(d.client||'')}</a> <small>${statusOf(d)}</small> <button data-dup=${d.id}>Copy</button> <button data-x=${d.id}>Delete</button></li>`).join('')}</ul>`;
+ app.querySelectorAll('[data-n]').forEach(b=>b.onclick=()=>{const p=Store.get('profile',{}),t=TERMS[p.terms]??0;edit(buildDoc(b.dataset.n,'General','',null,p))});
+ app.querySelectorAll('[data-o]').forEach(a=>a.onclick=e=>{e.preventDefault();edit(docs.find(d=>d.id===a.dataset.o))});
+ app.querySelectorAll('[data-x]').forEach(b=>b.onclick=()=>{if(confirm('Delete document?')){Store.remove('docs',b.dataset.x);list()}});
+ app.querySelectorAll('[data-dup]').forEach(b=>b.onclick=()=>{const o=docs.find(d=>d.id===b.dataset.dup);Store.upsert('docs',{...o,id:undefined,number:nextNo(o.type),date:Calc.today(),payments:[],recur:'none',nextRun:undefined});list()});
+ $('#qk').onclick=()=>quick();$('#q').oninput=e=>app.querySelectorAll('li').forEach(li=>li.hidden=!li.textContent.toLowerCase().includes(e.target.value.toLowerCase()));
+ $('#pf').onclick=profile;$('#dc').onclick=directory;$('#ex').onclick=expenses;$('#trm').onclick=taxRates;$('#rp').onclick=reports;
+ $('#bk').onclick=async()=>Pdf.download('backup.json',await Store.backup(),'application/json');
+ $('#rs').onchange=async e=>{try{await Store.restore(await e.target.files[0].text());list()}catch(x){alert(x.message)}};
+ $('#cv').onclick=()=>Pdf.download('documents.csv',Store.csv(docs,Calc),'text/csv');
+ $('#pl').onclick=()=>alert('Privacy: business, client and document data never leave this device. The internet is used only for store billing checks, an optional exchange-rate lookup you start (it sends just two currency codes and the invoice date to api.frankfurter.dev) and links you open. Documents and client data are never uploaded.\nLicenses: app code MIT; no third-party runtime libraries.');
+ $('#er').onclick=()=>{if(confirm('Erase ALL local business data, clients, documents and expenses from this device? Export a backup first.')){Object.keys(localStorage).filter(k=>k.startsWith('ie_')&&k!=='ie_entitlement').forEach(k=>localStorage.removeItem(k));list()}};
+ $('#st').onclick=()=>alert(`Status: ${ent.state}${ent.expiresAt?' until '+new Date(ent.expiresAt).toLocaleDateString():''}${ent.sandbox?' (preview)':''}${ent.offline?' (offline cache)':''}`);
+ $('#rf').onclick=async()=>{ent=await Billing.refresh();Billing.isUnlocked(ent)?alert('License active.'):paywall()}}
+function profile(){app.oninput=app.onchange=null;const p=Store.get('profile',{currency:'USD',terms:'Net 14',dateFmt:'YYYY-MM-DD',numFmt:'1,234.56'});
+ const f=(k,l)=>`<label>${l} <input data-k=${k} value="${escH(p[k]||'')}"></label><br>`;
+ app.innerHTML=`<h2>Business profile</h2>${f('name','Company')}${f('address','Address')}${f('contact','Contact')}${f('website','Website')}<label>Country preset <select data-k=country>${opts(Object.keys(COUNTRY),p.country)}</select></label><br>${f('taxId',(p.taxLabel||'Tax ID')+' (your number)')}${f('regNo','Company / registration no.')}<label>Paper <select data-k=paper>${opts(['A4','Letter'],p.paper||'A4')}</select></label><br>${f('footer','Footer note (printed on documents)')}${f('emailTpl','Message template: {client} {type} {number} {total} {balance} {due}')}${f('payInfo','Payment details (bank / UPI / PayPal)')}<label>Document language <select data-k=lang>${opts(Pdf.LANGS,p.lang||'en')}</select></label> <label>US state (base rate) <select data-k=usState>${opts(['',...Object.keys(US_STATES)],p.usState)}</select></label><br><button id=trb>Tax rates (type your own)</button><br><h3>E-invoice (Peppol / XRechnung)</h3>${f('eiStreet','Street')}${f('eiCity','City')}${f('eiZip','Postcode')}${f('eiCc','Country code (DE, GB, FR...)')}${f('eiEp','Electronic address (email or 0088:id)')}${f('eiIban','IBAN')}${f('eiContact','Contact name')}${f('eiPhone','Contact phone')}${f('eiMail','Contact email')}<label>Format <select data-k=eiFmt>${opts(['peppol','xrechnung'],p.eiFmt||'peppol')}</select></label><br>${f('currency','Currency (ISO)')}<label>Date <select data-k=dateFmt>${opts(['YYYY-MM-DD','DD/MM/YYYY','MM/DD/YYYY'],p.dateFmt)}</select></label> <label>Numbers <select data-k=numFmt>${opts(['1,234.56','1.234,56','1 234,56'],p.numFmt)}</select></label><br>
+ <label>Payment terms <select data-k=terms>${opts([...Object.keys(TERMS),'Custom date'],p.terms)}</select></label><br><label>Logo <input type=file id=lg accept=image/*></label> ${p.logo?`<img src="${p.logo}" height=40>`:''}<br><button id=sv>Save</button> <button id=bk>Back</button> <button id=dl>Delete business profile</button>`;
+ $('#trb').onclick=taxRates;
+ $('#dl').onclick=()=>{if(confirm('Delete business profile (logo, address, tax ID)? Documents are kept.')){Store.set('profile',{});setLocale({});profile()}};
+ $('#lg').onchange=async e=>{p.logo=await Pdf.readImg(e.target.files[0])};
+ $('#sv').onclick=()=>{app.querySelectorAll('[data-k]').forEach(e=>p[e.dataset.k]=e.value);const c=COUNTRY[p.country];if(c&&p.country!==p._c){Object.assign(p,{currency:c.cur,taxName:c.name,defTax:c.tax,taxLabel:c.idLabel,dateFmt:c.dateFmt,numFmt:c.numFmt,paper:c.paper,invoiceTitle:c.title||'',tax2Name:c.t2?c.t2[0]:'',tax2Rate:c.t2?c.t2[1]:0,footer:c.footer||'',lang:c.lang||'en',_c:p.country})}if(p.country==='United States (sales tax)'&&US_STATES[p.usState]!=null&&p.usState!==p._s){p.defTax=US_STATES[p.usState];p._s=p.usState}Store.set('profile',p);setLocale(p);list()};$('#bk').onclick=list}
+function directory(){app.oninput=app.onchange=null;const C=Store.get('clients',[]),I=Store.get('items',[]);
+ app.innerHTML=`<h2>Clients</h2><ul>${C.map(c=>`<li><a href=# data-cd=${c.id}>${escH(c.name)}</a> ${escH(c.email||'')} <button data-dc=${c.id}>x</button></li>`).join('')}</ul>
+ <input id=cn placeholder=Name><input id=ce placeholder="Email/phone"><input id=ca placeholder=Address><input id=cx placeholder="Tax ID"><button id=ac>Add client</button>
+ <h2>Items</h2><ul>${I.map(i=>`<li>${escH(i.name)} ${escH(i.sku||'')} ${Calc.money(i.rate)} tax ${i.tax}% disc ${i.disc||0}% stock ${i.stock??'-'} <button data-di=${i.id}>x</button></li>`).join('')}</ul>
+ <input id=in placeholder="Name/description"><input id=is placeholder=SKU size=6><input id=ir placeholder=Rate size=6><input id=it placeholder="Tax %" size=4><input id=id placeholder="Disc %" size=4><input id=iq placeholder=Stock size=4><button id=ai>Add item</button> <button id=bk>Back</button>`;
+ $('#ac').onclick=()=>{if($('#cn').value){Store.upsert('clients',{name:$('#cn').value,email:$('#ce').value,address:$('#ca').value,taxId:$('#cx').value});directory()}};
+ $('#ai').onclick=()=>{if($('#in').value){Store.upsert('items',{name:$('#in').value,sku:$('#is').value,rate:Calc.toCents($('#ir').value),tax:Calc.rate($('#it').value),disc:Calc.rate($('#id').value),stock:$('#iq').value===''?null:Calc.num($('#iq').value)});directory()}};
+ app.querySelectorAll('[data-dc]').forEach(b=>b.onclick=()=>{Store.remove('clients',b.dataset.dc);directory()});
+ app.querySelectorAll('[data-di]').forEach(b=>b.onclick=()=>{Store.remove('items',b.dataset.di);directory()});
+ app.querySelectorAll('[data-cd]').forEach(a=>a.onclick=e=>{e.preventDefault();clientDetail(a.dataset.cd)});$('#bk').onclick=list}
+function edit(d){const p=Store.get('profile',{}),C=Store.get('clients',[]),I=Store.get('items',[]);
+ app.innerHTML=`<h2>${Pdf.TL[d.type]} ${escH(d.number)}</h2><input id=cl list=cls placeholder=Client value="${escH(d.client||'')}"><datalist id=cls>${C.map(c=>`<option>${escH(c.name)}</option>`).join('')}</datalist>
+ Due <input type=date id=du value="${d.due||''}"> Tax <select id=tm>${opts(['exclusive','inclusive'],d.taxMode)}</select><br>
+ Discount <input id=dd size=4 value="${d.disc||0}"><select id=dt>${opts(['percent','fixed'],d.discType||'percent')}</select> Shipping <input id=sh size=5 value="${((d.shipping||0)/100).toFixed(2)}"> ship tax <input id=sht size=3 value="${d.shipTax||0}">% Paid <input id=pd size=6 value="${((d.payments||[]).reduce((a,x)=>a+x.amount,0)/100).toFixed(2)}"><br>
+ ${d.items.map((i,n)=>`<div><input data-f=name data-n=${n} list=its value="${escH(i.name)}" placeholder=Item> <input data-f=qty data-n=${n} value=${i.qty} size=3> <input data-f=rate data-n=${n} value=${(i.rate/100).toFixed(2)} size=6> <input data-f=tax data-n=${n} list=trs value=${i.tax} size=3>% <input data-f=disc data-n=${n} value=${i.disc||0} size=3>off</div>`).join('')}<datalist id=its>${I.map(i=>`<option>${escH(i.name)}</option>`).join('')}</datalist>
+ <button id=ai>+ line</button> Stamp <select id=sp><option></option>${opts(['PAID','UNPAID','PARTIAL','ESTIMATE','RECEIPT'],d.stamp)}</select><br>
+ <canvas id=sg width=300 height=100></canvas><button id=sc>Clear</button> <input id=ty placeholder="Type signature"> Scale <input type=range id=ss min=.5 max=2 step=.1 value=${d.sigScale||1}> Rotate <input type=range id=sr min=-30 max=30 value=${d.sigRot||0}><br>
+ Language <select id=lg2>${Pdf.LANGS.map(l=>`<option ${(d.lang||p.lang||'en')===l?'selected':''}>${l}</option>`).join('')}</select> Buyer ref <input id=brf size=10 value="${escH(d.buyerRef||'')}"><datalist id=trs>${rateOpts(p)}</datalist><br>Treatment <select id=tcs>${[['standard','Standard'],['exempt','Tax exempt'],['zero','Zero-rated'],['reverse','Reverse charge']].map(([v,l])=>`<option value=${v} ${(d.taxCase||'standard')===v?'selected':''}>${l}</option>`).join('')}</select> Currency <input id=cu size=4 value="${d.currency||p.currency||''}"> FX to ${p.currency||'home'} <input id=fx size=7 value="${d.fxRate||''}"> <button id=fxb>Fetch</button> Supply date <input type=date id=sd value="${d.supplyDate||''}"><br>Bill-to address <input id=ca2 value="${escH(d.clientAddr||'')}"> Client tax ID <input id=cx2 value="${escH(d.clientTaxId||'')}"> Tax 2 <input id=t2n size=5 value="${escH(d.tax2Name||'')}"><input id=t2r size=4 value="${d.tax2Rate||0}">%<br><label>Photos <input type=file id=ph accept=image/* multiple></label><br>Unit <input id=un size=6 value="${escH(d.unit||'')}"> Template <select id=tp>${opts(['classic','modern','minimal'],d.template)}</select> Method <select id=pm>${opts(['Cash','Check','Debit card','Credit card','Bank transfer'],d.method)}</select> Repeat <select id=rc>${opts(['none','weekly','monthly'],d.recur||'none')}</select><br><input id=em placeholder="Client email or phone" value="${escH(d.email||'')}"> <button id=ct>From contacts</button> <input id=nt placeholder="Notes / terms" value="${escH(d.notes||'')}"><br>
+ <button id=sv>Save</button> ${['estimate','proforma'].includes(d.type)?'<button id=cvt>Convert to Invoice</button>':''} <button id=pr>Print / PDF</button> <button id=im>Save image</button> <button id=xe>E-invoice XML</button> <button id=ml>Email</button> <button id=tx>Text</button> <button id=wa>WhatsApp</button>${['invoice','receipt'].includes(d.type)?' <button id=mp>Mark paid</button>':''}${d.type==='invoice'?' <button id=rcp>Make receipt</button>':''} <button id=bk>Back</button><div id=pv></div>`;
+ const cv=$('#sg'),pg=Pdf.pad(cv),BLANK=(()=>{const b=document.createElement('canvas');b.width=cv.width;b.height=cv.height;return b.toDataURL()})();if(d.sig){const im=new Image();im.onload=()=>cv.getContext('2d').drawImage(im,0,0);im.src=d.sig}
+ const sync=()=>{d.client=$('#cl').value;{const cc=C.find(x=>x.name===$('#cl').value);if(cc){if(!$('#ca2').value)$('#ca2').value=cc.address||'';if(!$('#cx2').value)$('#cx2').value=cc.taxId||''}}d.template=$('#tp').value;d.unit=$('#un').value;d.taxCase=$('#tcs').value;d.lang=$('#lg2').value;d.buyerRef=$('#brf').value;{const u=($('#cu').value||'').toUpperCase();d.currency=/^[A-Z]{3}$/.test(u)?u:''}d.supplyDate=$('#sd').value;d.clientAddr=$('#ca2').value;d.clientTaxId=$('#cx2').value;d.tax2Name=$('#t2n').value;d.tax2Rate=Calc.rate($('#t2r').value);d.method=$('#pm').value;d.recur=$('#rc').value;d.email=$('#em').value;d.notes=$('#nt').value;if(d.recur!=='none'&&!d.nextRun)d.nextRun=nextDate(d.date,d.recur);if(d.recur==='none')d.nextRun=undefined;d.due=$('#du').value;d.taxMode=$('#tm').value;d.disc=Calc.num($('#dd').value);d.discType=$('#dt').value;d.shipping=Calc.toCents($('#sh').value);d.shipTax=Calc.rate($('#sht').value);{const fv=Calc.rate($('#fx').value);d.fxRate=fv>0?fv:undefined}d.stamp=$('#sp').value;d.sigScale=+$('#ss').value;d.sigRot=+$('#sr').value;
+  const pa=Calc.toCents($('#pd').value);d.payments=pa?[{amount:pa}]:[];
+  app.querySelectorAll('[data-f]').forEach(e=>{const i=d.items[e.dataset.n],f=e.dataset.f;i[f]=f==='name'?e.value:f==='rate'?Calc.toCents(e.value):f==='tax'||f==='disc'?Calc.rate(e.value):Calc.num(e.value);
+   if(f==='name'){const m=I.find(x=>x.name===e.value);if(m&&!i._f){Object.assign(i,{sku:m.sku,rate:m.rate,tax:m.tax,disc:m.disc||0,_f:1})}}});
+  {const g=pg.data();d.sig=g===BLANK?undefined:g}$('#pv').innerHTML=Pdf.html(d,p,Calc)};
+ app.oninput=sync;app.onchange=sync;sync();
+ $('#ai').onclick=()=>{sync();d.items.push({name:'',qty:1,rate:0,tax:p.defTax||0});edit(d)};$('#sc').onclick=()=>{pg.clear();sync()};
+ $('#ty').oninput=e=>{Pdf.typed(e.target.value,cv);sync()};
+ $('#ph').onchange=async e=>{d.photos=d.photos||[];for(const f of e.target.files)d.photos.push(await Pdf.readImg(f));sync()};
+ $('#sv').onclick=()=>{sync();Store.upsert('docs',d);list()};$('#pr').onclick=()=>{sync();Pdf.print()};$('#bk').onclick=list;
+ $('#fxb').onclick=async()=>{sync();const h=p.currency||'USD',c0=d.currency||h;if(c0===h)return alert('The document currency equals your home currency.');try{const r=await fxFetch(c0,h,d.date);$('#fx').value=r.rate;sync();alert('ECB rate '+r.rate+' (rate date '+r.date+'; weekends use the previous working day).')}catch(e){alert('Could not fetch the rate ('+e.message+'). Enter it manually.')}};
+ $('#xe').onclick=()=>{sync();const r=EInv.build(d,p,C.find(x=>x.name===d.client)||{},Calc);r.errors.length?alert('Cannot export e-invoice:\n- '+r.errors.join('\n- ')):Pdf.download(d.number+'.xml',r.xml,'application/xml')};
+ $('#im').onclick=async()=>{sync();try{Pdf.download(d.number+'.png',await Pdf.image(d,p,Calc),'image/png')}catch(e){alert('Image export failed: '+e.message)}};
+ $('#ml').onclick=()=>{sync();location.href='mailto:'+((d.email||'').includes('@')?encodeURIComponent(d.email):'')+'?subject='+encodeURIComponent(Pdf.TL[d.type]+' '+d.number)+'&body='+encodeURIComponent(msgText(d,p))};
+ $('#tx').onclick=()=>{sync();location.href='sms:'+((d.email||'').includes('@')?'':encodeURIComponent(d.email||''))+'?body='+encodeURIComponent(msgText(d,p))};
+ $('#wa').onclick=()=>{sync();location.href='https://wa.me/?text='+encodeURIComponent(msgText(d,p))};
+ if($('#mp'))$('#mp').onclick=()=>{sync();d.payments=[{amount:Calc.compute(d).total}];d.stamp='PAID';edit(d)};
+ $('#ct').onclick=async()=>{try{const x=await navigator.contacts.select(['name','email','tel'],{});if(x[0]){$('#cl').value=x[0].name?.[0]||'';$('#em').value=x[0].email?.[0]||x[0].tel?.[0]||'';sync()}}catch{alert('Contact picker is not available here; type the details.')}};
+ if($('#rcp'))$('#rcp').onclick=()=>{sync();const n={...d,id:undefined,type:'receipt',number:nextNo('receipt'),from:d.id,stamp:'RECEIPT',recur:'none',nextRun:undefined};Store.upsert('docs',n);edit(n)};
+ if($('#cvt'))$('#cvt').onclick=()=>{sync();const n={...d,id:undefined,type:'invoice',number:nextNo('invoice'),from:d.id,stamp:'UNPAID'};Store.upsert('docs',n);edit(n)}}
+
+const CT=(cur,tax,name,idLabel,o={})=>({cur,tax,name,idLabel,dateFmt:'DD/MM/YYYY',numFmt:'1,234.56',paper:'A4',...o}),EU={numFmt:'1.234,56'};
+const COUNTRY={None:null,
+'United States (sales tax)':CT('USD',0,'Sales tax','EIN / Tax ID',{dateFmt:'MM/DD/YYYY',paper:'Letter',footer:'Thank you for your business.'}),
+'United Kingdom (VAT)':CT('GBP',20,'VAT','VAT no.',{footer:'Late payments may incur statutory interest and recovery costs.'}),
+'Ireland (VAT)':CT('EUR',23,'VAT','VAT no.'),
+'Canada (GST/HST)':CT('CAD',5,'GST/HST','GST/HST no.',{dateFmt:'YYYY-MM-DD',paper:'Letter'}),
+'Canada - Quebec (GST+QST)':CT('CAD',5,'GST','GST/QST no.',{dateFmt:'YYYY-MM-DD',paper:'Letter',t2:['QST',9.975]}),
+'Australia (GST)':CT('AUD',10,'GST','ABN',{title:'Tax Invoice'}),
+'New Zealand (GST)':CT('NZD',15,'GST','GST no.',{title:'Tax Invoice'}),
+'Germany (USt)':CT('EUR',19,'USt','USt-IdNr.',EU),'France (TVA)':CT('EUR',20,'TVA','N° TVA',{numFmt:'1 234,56'}),
+'Netherlands (BTW)':CT('EUR',21,'BTW','BTW-nr.',EU),'Spain (IVA)':CT('EUR',21,'IVA','NIF/CIF',EU),'Italy (IVA)':CT('EUR',22,'IVA','Partita IVA',EU),
+'Sweden (moms)':CT('SEK',25,'Moms','VAT no.',{numFmt:'1 234,56',dateFmt:'YYYY-MM-DD'}),'Switzerland (MWST)':CT('CHF',8.1,'MWST','MWST-Nr.'),
+'Japan (consumption tax)':CT('JPY',10,'Consumption tax','Invoice reg. no. (T+13 digits)',{dateFmt:'YYYY-MM-DD'}),
+'Singapore (GST)':CT('SGD',9,'GST','GST reg. no.',{title:'Tax Invoice',dateFmt:'DD/MM/YYYY'}),
+'India (GST)':CT('INR',18,'GST','GSTIN')};
+const plus=(s,n)=>{const d=new Date(s+'T00:00:00Z');d.setUTCDate(d.getUTCDate()+n);return d.toISOString().slice(0,10)};
+const nextDate=(s,r)=>{const d=new Date(s+'T00:00:00Z');r==='weekly'?d.setUTCDate(d.getUTCDate()+7):d.setUTCMonth(d.getUTCMonth()+1);return d.toISOString().slice(0,10)};
+const setLocale=p=>{Calc.loc.cur=p.currency||'USD';Pdf.paper(p.paper||'A4');Calc.loc.l={'1.234,56':'de-DE','1 234,56':'fr-FR','1,234.56':'en-US'}[p.numFmt]};
+const statusOf=d=>{if(!['invoice','receipt'].includes(d.type))return Pdf.TL[d.type];const c=Calc.compute(d);return c.total>0&&c.balance<=0?'Paid':c.paid>0?(c.overdue?'Partial, overdue':'Partial'):c.overdue?'Overdue':d.type==='receipt'?'Receipt':'Unpaid'};
+function runRecurring(){const t=Calc.today(),T=TERMS[Store.get('profile',{}).terms]??0;
+ Store.get('docs',[]).forEach(d=>{let n=0;while(d.recur&&d.recur!=='none'&&d.nextRun&&d.nextRun<=t&&n++<12){Store.upsert('docs',{...d,id:undefined,number:nextNo(d.type),date:d.nextRun,due:plus(d.nextRun,T),payments:[],stamp:'UNPAID',recur:'none',nextRun:undefined,from:d.id});d.nextRun=nextDate(d.nextRun,d.recur);Store.upsert('docs',d)}})}
+function expenses(){app.oninput=app.onchange=null;const E=Store.get('expenses',[]),cur=Store.get('profile',{}).currency;
+ app.innerHTML=`<h2>Expenses</h2><input type=date id=ed value="${Calc.today()}"><input id=eq placeholder=Description><input id=ec placeholder=Category size=8><input id=ea placeholder=Amount size=7><input id=et placeholder="Tax paid" size=6><button id=ae>Add</button>
+ <table>${E.sort((a,b)=>b.date.localeCompare(a.date)).map(x=>`<tr><td>${Calc.fmtDate(x.date,Store.get('profile',{}))}</td><td>${escH(x.desc)}</td><td>${escH(x.cat||'')}</td><td>${Calc.money(x.amount,cur)}</td><td><button data-e=${x.id}>x</button></td></tr>`).join('')}</table><button id=xc>CSV</button> <button id=bk>Back</button>`;
+ $('#ae').onclick=()=>{const a=Calc.toCents($('#ea').value);if(a){Store.upsert('expenses',{date:$('#ed').value,desc:$('#eq').value,cat:$('#ec').value,amount:a,tax:Calc.toCents($('#et').value)});expenses()}};
+ app.querySelectorAll('[data-e]').forEach(b=>b.onclick=()=>{Store.remove('expenses',b.dataset.e);expenses()});
+ $('#xc').onclick=()=>Pdf.download('expenses.csv','Date,Description,Category,Amount\n'+E.map(x=>[x.date,'"'+x.desc.replace(/"/g,'""')+'"',x.cat||'',x.amount/100].join(',')).join('\n'),'text/csv');$('#bk').onclick=list}
+function reports0(){app.oninput=app.onchange=null;const cur=Store.get('profile',{}).currency||'USD',m=v=>Calc.money(v,cur),by={},cl={};let out=0,od=0,skip=0;
+ Store.get('docs',[]).forEach(d=>{const fx=fxOf(d,cur);if(!fx){skip++;return}const c0=Calc.compute(d),c=fx===1?c0:{...c0,total:Math.round(c0.total*fx),paid:Math.round(c0.paid*fx),balance:Math.round(c0.balance*fx)},k=d.date.slice(0,7);by[k]=by[k]||{i:0,e:0};
+  if(d.type==='creditnote'){const v=-c.total;by[k].i+=v;cl[d.client||'—']=(cl[d.client||'—']||0)+v}
+  if(d.type==='invoice'||(d.type==='receipt'&&!d.from)){const v=d.type==='receipt'?(c.paid||c.total):c.paid;by[k].i+=v;cl[d.client||'—']=(cl[d.client||'—']||0)+v}
+  if(d.type==='invoice'&&c.balance>0){out+=c.balance;if(c.overdue)od+=c.balance}});
+ Store.get('expenses',[]).forEach(x=>{const k=x.date.slice(0,7);by[k]=by[k]||{i:0,e:0};by[k].e+=x.amount});
+ const T=Object.values(by).reduce((a,x)=>({i:a.i+x.i,e:a.e+x.e}),{i:0,e:0});
+ app.innerHTML=`<h2>Reports</h2><p>Income ${m(T.i)} · Expenses ${m(T.e)} · <b>Net ${m(T.i-T.e)}</b><br>Outstanding ${m(out)} · Overdue ${m(od)}</p>${skip?`<p>${skip} document(s) in other currencies have no exchange rate (set one on the document) and are not included.</p>`:''}
+ <table><tr><th>Month</th><th>Income</th><th>Expenses</th><th>Net</th></tr>${Object.keys(by).sort().reverse().map(k=>`<tr><td>${k}</td><td>${m(by[k].i)}</td><td>${m(by[k].e)}</td><td>${m(by[k].i-by[k].e)}</td></tr>`).join('')}</table>
+ <p><button id=tr>Tax summary</button></p><h3>By client</h3><table>${Object.entries(cl).sort((a,b)=>b[1]-a[1]).map(([n,v])=>`<tr><td>${escH(n)}</td><td>${m(v)}</td></tr>`).join('')}</table><button id=bk>Back</button>`;$('#bk').onclick=list}
+const msgText=(d,p)=>{const c=Calc.compute(d),m=v=>Calc.money(v,d.currency||p.currency);return(p.emailTpl||'Hello {client}, your {type} {number} totals {total}. Balance {balance}, due {due}.').replace(/\{(\w+)\}/g,(_,k)=>({client:d.client||'',type:Pdf.TL[d.type].toLowerCase(),number:d.number,total:m(c.total),balance:m(c.balance),due:Calc.fmtDate(d.due,p)}[k]??''))};
+function clientDetail(id){app.oninput=app.onchange=null;const c=Store.get('clients',[]).find(x=>x.id===id),p=Store.get('profile',{}),D=Store.get('docs',[]).filter(d=>d.client===c.name);
+ const out=D.filter(d=>d.type==='invoice').reduce((a,d)=>a+Math.max(0,Calc.compute(d).balance),0);
+ app.innerHTML=`<h2>${escH(c.name)}</h2><input data-c=name value="${escH(c.name)}"><input data-c=email value="${escH(c.email||'')}" placeholder="Email/phone"><input data-c=address value="${escH(c.address||'')}" placeholder=Address><input data-c=taxId value="${escH(c.taxId||'')}" placeholder="Tax ID"><input data-c=notes value="${escH(c.notes||'')}" placeholder=Notes><input data-c=street value="${escH(c.street||'')}" placeholder=Street><input data-c=city value="${escH(c.city||'')}" placeholder=City><input data-c=zip value="${escH(c.zip||'')}" placeholder=Postcode><input data-c=cc value="${escH(c.cc||'')}" placeholder="Country code"><input data-c=endpoint value="${escH(c.endpoint||'')}" placeholder="E-invoice address"><p>${D.length} documents · Outstanding ${Calc.money(out,p.currency)}</p><ul>${D.map(d=>`<li>${escH(d.number)} ${statusOf(d)} ${Calc.money(Calc.compute(d).total,p.currency)}</li>`).join('')}</ul><button id=sv>Save</button> <button id=bk>Back</button>`;
+ $('#sv').onclick=()=>{app.querySelectorAll('[data-c]').forEach(e=>c[e.dataset.c]=e.value);Store.upsert('clients',c);directory()};$('#bk').onclick=directory}
+const PFX={estimate:'EST',invoice:'INV',proforma:'PRO',creditnote:'CN',po:'PO',receipt:'REC',delivery:'DN'};
+const PRESETS={'General':{unit:'',lines:['']},'Freelance / consulting':{unit:'hrs',lines:['Consulting']},'Contractor (labor + materials)':{unit:'',lines:['Labor','Materials']},'Retail / product sales':{unit:'pcs',lines:['']},'Rental':{unit:'days',lines:['Rental']},'Cleaning / home service':{unit:'',lines:['Service visit']},'Transport / delivery':{unit:'km',lines:['Delivery']},'Repair / maintenance':{unit:'',lines:['Parts','Labor']}};
+function buildDoc(type,preset,client,lines,p={}){const P=PRESETS[preset]||PRESETS.General,today=Calc.today(),T=TERMS[p.terms]??0;
+ const items=(lines&&lines.length?lines:P.lines.map(n=>({name:n,qty:1,rate:0}))).map(l=>({name:l.name||'',qty:+l.qty||1,rate:l.rate||0,tax:l.tax??(p.defTax||0),sku:l.sku}));
+ return{type,number:nextNo(type),date:today,due:plus(today,T),client:client||'',items,payments:[],taxMode:p.taxMode||'exclusive',photos:[],template:'classic',recur:'none',unit:P.unit,currency:p.currency,tax2Name:p.tax2Name,tax2Rate:p.tax2Rate||0,taxCase:'standard',lang:p.lang||'en',stamp:{receipt:'RECEIPT',estimate:'ESTIMATE',invoice:'UNPAID'}[type]||''}}
+function quick(type='invoice',preset='General',client='',rows){const p=Store.get('profile',{}),D=Store.get('docs',[]),I=Store.get('items',[]);
+ const recent=[...new Set(D.map(d=>d.client).filter(Boolean).reverse())].slice(0,5);rows=rows||PRESETS[preset].lines.map(n=>({name:n,qty:1,rate:0}));
+ app.innerHTML=`<h2>⚡ Quick create</h2><select id=qt>${Object.keys(PFX).map(t=>`<option value=${t} ${t===type?'selected':''}>${Pdf.TL[t]}</option>`).join('')}</select> <select id=qp>${opts(Object.keys(PRESETS),preset)}</select><br>
+ <input id=qc list=cls placeholder=Client value="${escH(client)}"><datalist id=cls>${Store.get('clients',[]).map(c=>`<option>${escH(c.name)}</option>`).join('')}</datalist><br>${recent.map(c=>`<button data-rc="${escH(c)}">${escH(c)}</button>`).join(' ')} <button id=rl>Repeat last for client</button>
+ <div>${rows.map((r,n)=>`<div><input data-q=name data-n=${n} list=its value="${escH(r.name)}" placeholder="Item / service"> <input data-q=qty data-n=${n} size=3 inputmode=decimal value=${r.qty}> <input data-q=rate data-n=${n} size=7 inputmode=decimal placeholder=Price value="${r.rate?(r.rate/100).toFixed(2):''}"></div>`).join('')}</div><datalist id=its>${I.map(i=>`<option>${escH(i.name)}</option>`).join('')}</datalist>
+ <button id=ar>+ line</button><h3 id=tt></h3><button id=go>Create ▸</button> <button id=bk>Back</button>`;
+ const cur=()=>[$('#qt').value||type,$('#qp').value||preset,$('#qc').value];const again=r=>quick(...cur(),r||rows);
+ const tot=()=>{const d=buildDoc(...cur(),rows,p);$('#tt').textContent='Total '+Calc.money(Calc.compute(d).total,p.currency)};
+ app.oninput=e=>{const f=e.target.dataset;if(f&&f.q){const r=rows[f.n];r[f.q]=f.q==='name'?e.target.value:f.q==='rate'?Calc.toCents(e.target.value):Calc.num(e.target.value);tot()}};
+ app.onchange=e=>{const t=e.target,f=t.dataset||{};if(t.id==='qp')again(rows.every(r=>!r.name&&!r.rate)?PRESETS[t.value].lines.map(n=>({name:n,qty:1,rate:0})):rows);else if(t.id==='qt')again();
+  else if(f.q==='name'){const m=I.find(x=>x.name===t.value);if(m){Object.assign(rows[f.n],{rate:m.rate,tax:m.tax,sku:m.sku});again()}}};
+ app.querySelectorAll('[data-rc]').forEach(b=>b.onclick=()=>quick(cur()[0],cur()[1],b.dataset.rc,rows));
+ $('#ar').onclick=()=>{rows.push({name:'',qty:1,rate:0});again()};
+ $('#rl').onclick=()=>{const l=[...D].reverse().find(d=>d.client===$('#qc').value);l?again(l.items.map(i=>({...i}))):alert('No earlier document for this client.')};
+ $('#go').onclick=()=>{const L=rows.filter(r=>r.name||r.rate);if(!L.length)return alert('Add at least one item with a price.');const d=buildDoc(...cur(),L,p);
+  if(d.client&&!Store.get('clients',[]).some(c=>c.name===d.client))Store.upsert('clients',{name:d.client});
+  L.forEach(r=>{if(r.name&&r.rate&&!I.some(x=>x.name===r.name))Store.upsert('items',{name:r.name,rate:r.rate,tax:r.tax??(p.defTax||0),sku:'',disc:0,stock:null})});
+  Store.upsert('docs',d);edit(d)};
+ $('#bk').onclick=list;tot()}
+const US_STATES={Alabama:4,Alaska:0,Arizona:5.6,Arkansas:6.5,California:7.25,Colorado:2.9,Delaware:0,'District of Columbia':7,Florida:6,Georgia:4,Idaho:6,Illinois:6.25,Indiana:7,Iowa:6,Kansas:6.5,Kentucky:6,Louisiana:5,Maine:5.5,Maryland:6,Mississippi:7,Nevada:6.85,'New York':4,'South Carolina':6,'South Dakota':4.2,Vermont:6,Wyoming:4};
+Object.assign(COUNTRY,{'Austria (USt)':CT('EUR',20,'USt','UID-Nr.',{...EU,rates:[20,13,10,0],lang:'de'}),'Belgium (BTW/TVA)':CT('EUR',21,'BTW/TVA','BTW/TVA no.',{...EU,rates:[21,12,6,0]}),'Denmark (moms)':CT('DKK',25,'Moms','CVR-nr.',{...EU,rates:[25,0]}),'Finland (ALV)':CT('EUR',25.5,'ALV','ALV-tunnus',{numFmt:'1 234,56',rates:[25.5,13.5,0]})});
+Object.entries({'Germany (USt)':{rates:[19,7,0],lang:'de'},'France (TVA)':{rates:[20,5.5],lang:'fr'},'Spain (IVA)':{rates:[21,10],lang:'es'},'Italy (IVA)':{lang:'it'},'Netherlands (BTW)':{rates:[21,9],lang:'nl'},'Sweden (moms)':{lang:'sv'},'Japan (consumption tax)':{lang:'ja'},'United Kingdom (VAT)':{rates:[20,5,0]},'Ireland (VAT)':{rates:[23,0]}}).forEach(([k,v])=>Object.assign(COUNTRY[k],v));
+const rateList=p=>[...new Set([p.defTax,...(COUNTRY[p.country]?.rates||[]),...String(p.myRates||'').split(',').map(x=>parseFloat(x.split(':').pop())),...Store.get('taxrates',[]).map(t=>t.rate)].filter(x=>x!=null&&!isNaN(x)))];
+function taxSummary(docs,exps,from,to,cur){const by={};let inp=0,n=0;const add=(l,b,t)=>{const r=by[l]=by[l]||{label:l,base:0,tax:0};r.base+=b;r.tax+=t};
+ docs.forEach(d=>{const fx=fxOf(d,cur);if(d.date<from||d.date>to||!fx)return;const g=d.type==='creditnote'?-1:(d.type==='invoice'||(d.type==='receipt'&&!d.from))?1:0;if(!g)return;n++;const c=Calc.compute(d);
+  c.rates.forEach(r=>add(r.rate+'%',g*fx*r.base,g*fx*r.tax));if(c.tax2)add((d.tax2Name||'Tax 2')+' '+d.tax2Rate+'%',g*fx*(c.subtotal-c.discount),g*fx*c.tax2)});
+ exps.forEach(x=>{if(x.date>=from&&x.date<=to)inp+=x.tax||0});const rows=Object.values(by).map(r=>({...r,base:Math.round(r.base),tax:Math.round(r.tax)})),out=rows.reduce((a,r)=>a+r.tax,0);return{rows,out,inp,net:out-inp,n}}
+function reports(){reports0();$('#tr').onclick=()=>taxReport()}
+function taxReport(from,to){app.oninput=app.onchange=null;const p=Store.get('profile',{}),cur=p.currency||'USD',m=v=>Calc.money(v,cur);from=from||new Date().getFullYear()+'-01-01';to=to||Calc.today();
+ const S=taxSummary(Store.get('docs',[]),Store.get('expenses',[]),from,to,cur);
+ app.innerHTML=`<h2>${p.taxName||'Tax'} summary</h2>From <input type=date id=tf value=${from}> To <input type=date id=tu value=${to}> <button id=ru>Run</button><table><tr><th>Rate</th><th>Net sales</th><th>Tax collected</th></tr>${S.rows.map(r=>`<tr><td>${r.label}</td><td>${m(r.base)}</td><td>${m(r.tax)}</td></tr>`).join('')}</table>
+ <p>Collected ${m(S.out)} − paid on expenses ${m(S.inp)} = <b>${m(S.net)}</b> ${S.net>=0?'payable':'refundable'}</p><p><small>${S.n} documents, invoice-date basis. A worksheet to help prepare your return; this app does not file taxes.</small></p><button id=cx3>CSV</button> <button id=bk>Back</button>`;
+ $('#ru').onclick=()=>taxReport($('#tf').value,$('#tu').value);$('#bk').onclick=reports;
+ $('#cx3').onclick=()=>Pdf.download('tax-summary.csv','Rate,Net sales,Tax collected\n'+S.rows.map(r=>[r.label,r.base/100,r.tax/100].join(',')).join('\n')+`\nCollected,,${S.out/100}\nPaid on expenses,,${S.inp/100}\nNet,,${S.net/100}`,'text/csv')}
+const escH=v=>String(v??'').replace(/[&<>"']/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
+const fxOf=(d,cur)=>!d.currency||d.currency===cur?1:(d.fxRate>0?d.fxRate:0);
+const openUrl=u=>window.AndroidFiles?(location.href=u):window.open(u,'_blank','noopener');
+const ft=u=>{const c=new AbortController(),t=setTimeout(()=>c.abort(),10000);return fetch(u,{signal:c.signal}).finally(()=>clearTimeout(t))};
+async function fxFetch(from,to,date){const tries=[[`https://api.frankfurter.dev/v2/rate/${from.toLowerCase()}/${to.toLowerCase()}?date=${date}`,j=>j.rate],[`https://api.frankfurter.dev/v1/${date}?base=${from}&symbols=${to}`,j=>j.rates&&j.rates[to]]];let err;
+ for(const[u,pick]of tries){try{const r=await ft(u);if(!r.ok)throw new Error('HTTP '+r.status);const j=await r.json(),v=pick(j);if(v>0)return{rate:v,date:j.date||date}}catch(e){err=e}}throw err||new Error('no rate returned')}
+const rateOpts=p=>rateList(p).map(r=>`<option value=${r}>`).join('')+Store.get('taxrates',[]).map(t=>`<option value=${t.rate}>${escH(t.name)}</option>`).join('');
+const EU_KEYS=['Germany (USt)','France (TVA)','Netherlands (BTW)','Spain (IVA)','Italy (IVA)','Ireland (VAT)','Austria (USt)','Belgium (BTW/TVA)','Denmark (moms)','Finland (ALV)','Sweden (moms)'];
+function rateLink(c){return c==='United Kingdom (VAT)'?'https://www.gov.uk/vat-rates':EU_KEYS.includes(c)?'https://www.europa.eu/youreurope/business/taxation/vat/vat-rules-rates':c==='United States (sales tax)'?'https://taxfoundation.org/data/all/state/2026-sales-tax-rates/':'https://duckduckgo.com/?q='+encodeURIComponent((c||'')+' official standard VAT GST rate')}
+function taxRates(){app.oninput=app.onchange=null;const T=Store.get('taxrates',[]),p=Store.get('profile',{});
+ app.innerHTML=`<h2>Tax rates</h2><p><small>Type any rate you need (decimal comma works: 9,975). Saved rates appear when you pick a tax % on a line. Confirm rates with your tax authority.</small></p><ul>${T.map(t=>`<li>${escH(t.name)}: <b>${t.rate}%</b> <button data-df=${t.id}>Default</button> <button data-d=${t.id}>x</button></li>`).join('')}</ul>
+ <input id=rn placeholder="Name (e.g. CA - San Jose)"><input id=rr placeholder="Rate %" size=7 inputmode=decimal><button id=ra>Save rate</button><br><button id=rp2>Add my country's standard rates</button> <button id=rw>Look up official rates online</button> <button id=bk>Back</button>`;
+ $('#ra').onclick=()=>{const n=$('#rn').value.trim(),r=Calc.rate($('#rr').value);if(!n||!(r>=0&&r<=100))return alert('Enter a name and a rate between 0 and 100.');const ex=T.find(t=>t.name===n);Store.upsert('taxrates',{id:ex&&ex.id,name:n,rate:r});taxRates()};
+ app.querySelectorAll('[data-d]').forEach(b=>b.onclick=()=>{Store.remove('taxrates',b.dataset.d);taxRates()});
+ app.querySelectorAll('[data-df]').forEach(b=>b.onclick=()=>{const t=T.find(x=>x.id===b.dataset.df);p.defTax=t.rate;Store.set('profile',p);alert('Default tax rate set to '+t.rate+'%')});
+ $('#rp2').onclick=()=>{(COUNTRY[p.country]?.rates||[]).concat(COUNTRY[p.country]?[COUNTRY[p.country].tax]:[]).forEach(r=>{const n=(p.taxName||'Tax')+' '+r+'%';if(!T.some(t=>t.name===n))Store.upsert('taxrates',{name:n,rate:r})});taxRates()};
+ $('#rw').onclick=()=>openUrl(rateLink(p.country));$('#bk').onclick=list}
+init();
+</script></body></html>
